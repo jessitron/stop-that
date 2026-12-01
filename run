@@ -1,0 +1,20 @@
+#!/bin/bash
+# Run one stop-that pass, with settings from ~/.config/stop-that/env.
+# launchd runs this every minute (see ./install). Run it yourself to see a pass:
+#   ./run                 one pass, with a summary line
+#   ./run --dry-run       find runaways but don't notify, message, or save state
+#   ./run --console       also print the spans
+set -euo pipefail
+
+# launchd's PATH is bare; uv (for the script's shebang) lives in one of these.
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+ENV_FILE="${STOP_THAT_ENV:-$HOME/.config/stop-that/env}"
+if [[ -f "$ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+
+exec "$(dirname "$0")/stop-that" "$@"

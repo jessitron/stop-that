@@ -1,0 +1,327 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#   "opentelemetry-sdk>=1.27",
+#   "opentelemetry-exporter-otlp-proto-http>=1.27",
+# ]
+# ///
+"""stop-that: notice runaway processes started by Claude Code sessions, and tell the
+session that started them. One pass per run; launchd runs it every minute.
+
+A process is "runaway" when it descends from a live `claude` session and either
+  - uses >= CPU_PCT percent CPU for CPU_MINUTES straight, or
+  - has a memory footprint (incl. compressed) >= MEM_GB. Memory acts on first sight:
+    a leak can outgrow RAM in under two minutes.
+
+For each session with runaways it logs, posts a macOS notification, and runs a short
+headless `claude -p` (same config dir as the session) that SendMessages the session,
+which wakes it even when idle. It never kills anything itself.
+
+Every pass also sends one OpenTelemetry trace: a `scan` span, a child span per
+session, and a grandchild span per process under it. Configure with the standard
+OTEL_* env vars (OTLP over HTTP). No OTEL_EXPORTER_OTLP_*ENDPOINT set: no telemetry.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from opentelemetry import trace
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
+from opentelemetry.trace import Status, StatusCode
+
+HOME = Path.home()
+env = os.environ.get
+CPU_PCT = float(env("STOP_THAT_CPU_PCT", "80"))
+CPU_MINUTES = float(env("STOP_THAT_CPU_MINUTES", "10"))
+MEM_GB = float(env("STOP_THAT_MEM_GB", "8"))
+RENOTIFY_MINUTES = float(env("STOP_THAT_RENOTIFY_MINUTES", "15"))
+CONFIG_DIRS = env("STOP_THAT_CONFIG_DIRS", f"{HOME}/.claude {HOME}/.claude-work {HOME}/.claude-personal").split()
+CLAUDE_BIN = env("STOP_THAT_CLAUDE_BIN", f"{HOME}/.local/bin/claude")
+MESSENGER_MODEL = env("STOP_THAT_MODEL", "haiku")
+ONLY_SESSION = env("STOP_THAT_ONLY_SESSION")  # for testing against one session
+STATE_DIR = Path(env("STOP_THAT_STATE_DIR", HOME / ".local/state/stop-that"))
+DRY_RUN = "--dry-run" in sys.argv
+CONSOLE = "--console" in sys.argv  # also print spans to stdout
+QUIET = "--quiet" in sys.argv  # no summary line (launchd passes this, to keep its log small)
+
+STATE_FILE = STATE_DIR / "state.json"
+LOG_FILE = STATE_DIR / "stop-that.log"
+SNAPSHOT_MARK = "/shell-snapshots/snapshot-"  # in the args of every Claude Bash-tool shell
+
+
+def setup_tracing():
+    provider = TracerProvider(resource=Resource.create({"service.name": env("OTEL_SERVICE_NAME", "stop-that")}))
+    if env("OTEL_EXPORTER_OTLP_ENDPOINT") or env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"):
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+    if CONSOLE:
+        provider.add_span_processor(BatchSpanProcessor(ConsoleSpanExporter()))
+    trace.set_tracer_provider(provider)
+    return provider, trace.get_tracer("stop-that")
+
+
+def log(msg):
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+    print(line)
+    if not DRY_RUN:
+        with LOG_FILE.open("a") as f:
+            f.write(line + "\n")
+
+
+def etime_seconds(s):
+    """ps etime, [[dd-]hh:]mm:ss, to seconds."""
+    days, _, rest = s.rpartition("-")
+    parts = [int(x) for x in rest.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    h, m, sec = parts
+    return (int(days) if days else 0) * 86400 + h * 3600 + m * 60 + sec
+
+
+def processes():
+    """pid -> {ppid, cpu, age, start, args}, from ps."""
+    out = subprocess.run(
+        ["/bin/ps", "-axo", "pid=,ppid=,pcpu=,etime=,lstart=,args="],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    procs = {}
+    for line in out.splitlines():
+        parts = line.split(None, 9)  # pid ppid pcpu etime dow mon day hh:mm:ss year args
+        if len(parts) < 10:
+            continue
+        procs[int(parts[0])] = {
+            "ppid": int(parts[1]), "cpu": float(parts[2]), "age": parts[3],
+            "start": " ".join(parts[4:9]), "args": parts[9],
+        }
+    return procs
+
+
+UNITS = {"B": 1 / 2**30, "K": 1 / 2**20, "M": 1 / 2**10, "G": 1, "T": 2**10}
+
+
+def footprints_gb():
+    """pid -> memory footprint in GB, from top. Unlike ps RSS, this counts compressed
+    memory: a leak that macOS has compressed shows here and not in ps."""
+    out = subprocess.run(
+        ["/usr/bin/top", "-l", "1", "-stats", "pid,mem"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    mem = {}
+    for line in out.splitlines():
+        m = re.match(r"\s*(\d+)\s+([\d.]+)([BKMGT])[+-]?\s*$", line)
+        if m:
+            mem[int(m.group(1))] = float(m.group(2)) * UNITS[m.group(3)]
+    return mem
+
+
+def sessions():
+    """claude pid -> session info, across config dirs. Sessions only see (and can only
+    message) other sessions in their own config dir, so we ask each one."""
+    found = {}
+    for cfg in CONFIG_DIRS:
+        if not Path(cfg).is_dir():
+            continue
+        r = subprocess.run(
+            [CLAUDE_BIN, "agents", "--json"],
+            capture_output=True, text=True, env={**os.environ, "CLAUDE_CONFIG_DIR": cfg},
+        )
+        try:
+            for s in json.loads(r.stdout):
+                found[s["pid"]] = {**s, "config_dir": cfg}
+        except (json.JSONDecodeError, KeyError):
+            log(f"could not list sessions for {cfg}: {r.stderr.strip()[:200]}")
+    return found
+
+
+def descendants(root, children):
+    stack, out = list(children.get(root, [])), []
+    while stack:
+        p = stack.pop()
+        out.append(p)
+        stack.extend(children.get(p, []))
+    return out
+
+
+def kind(pid, session_pid, procs):
+    """'bash' if a Claude Bash-tool shell is in the chain up to the session (a command or
+    background job the agent ran); 'other' for MCP servers, hooks, and the like."""
+    while pid != session_pid and pid in procs:
+        if SNAPSHOT_MARK in procs[pid]["args"]:
+            return "bash"
+        pid = procs[pid]["ppid"]
+    return "other"
+
+
+def load_state():
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def notify_user(title, text):
+    if DRY_RUN:
+        return
+    script = f"display notification {json.dumps(text)} with title {json.dumps(title)}"
+    subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True)
+
+
+def message_session(tracer, session, text):
+    """Have a headless Claude session SendMessage the target. Only a Claude session can
+    call SendMessage, and only to sessions in its own config dir."""
+    with tracer.start_as_current_span("message_session") as span:
+        span.set_attributes({"session.name": session["name"], "stop_that.message": text,
+                             "stop_that.dry_run": DRY_RUN, "stop_that.model": MESSENGER_MODEL})
+        if DRY_RUN:
+            log(f"[dry-run] would message {session['name']}:\n{text}")
+            return
+        prompt = (
+            f"Use ListAgents, then use SendMessage to send the text between the markers, "
+            f"verbatim, to the session named {session['name']}. Do nothing else. "
+            f"Reply with only what SendMessage returned.\n"
+            f"<<<BEGIN\n{text}\nEND>>>"
+        )
+        # Keep our OTEL_* settings away from the messenger: they're for us, not for it.
+        child_env = {k: v for k, v in os.environ.items() if not k.startswith("OTEL_")}
+        child_env["CLAUDE_CONFIG_DIR"] = session["config_dir"]
+        try:
+            r = subprocess.run(
+                [CLAUDE_BIN, "-p", "--model", MESSENGER_MODEL,
+                 # --allowedTools is variadic: it eats the prompt unless "--" ends it
+                 "--allowedTools", "ListAgents SendMessage ToolSearch", "--", prompt],
+                capture_output=True, text=True, timeout=240, cwd=STATE_DIR, env=child_env,
+            )
+        except subprocess.TimeoutExpired:
+            span.set_status(Status(StatusCode.ERROR, "messenger timed out"))
+            log(f"messenger -> {session['name']}: timed out")
+            return
+        reply = (r.stdout or r.stderr).strip()
+        span.set_attributes({"stop_that.messenger.exit_code": r.returncode,
+                             "stop_that.messenger.reply": reply[:2000]})
+        if r.returncode != 0:
+            span.set_status(Status(StatusCode.ERROR, "messenger failed"))
+        log(f"messenger -> {session['name']}: {reply[:300]}")
+
+
+def describe(p):
+    if p["mem_gb"] >= MEM_GB:
+        why = f"memory footprint {p['mem_gb']:.1f} GB (limit {MEM_GB:g} GB)"
+    else:
+        why = f"{p['cpu']:.0f}% CPU, above {CPU_PCT:g}% for the last {p['hot_minutes']:.0f} min"
+    return f"- pid {p['pid']}: {why}; running {p['age']} (d-hh:mm:ss); command: {p['args'][:200]}"
+
+
+def scan(tracer):
+    now = time.time()
+    procs = processes()
+    mem = footprints_gb()
+    sess = sessions()
+    if ONLY_SESSION:
+        sess = {k: v for k, v in sess.items() if v["name"] == ONLY_SESSION}
+    children = {}
+    for pid, p in procs.items():
+        children.setdefault(p["ppid"], []).append(pid)
+
+    old = load_state()
+    state = {}  # only processes that are hot right now survive; a dip resets the clock
+    offenders = {}  # claude pid -> [process info]
+    root = trace.get_current_span()
+    totals = {"processes": 0, "bash_processes": 0, "sessions_with_bash": 0, "runaways": 0,
+              "cpu_pct": 0.0, "mem_gb": 0.0}
+
+    for spid, s in sess.items():
+        with tracer.start_as_current_span("session") as sspan:
+            desc = descendants(spid, children)
+            stats = {"processes": len(desc), "bash_processes": 0, "cpu_pct": 0.0, "mem_gb": 0.0}
+            for pid in desc:
+                p = procs[pid]
+                m = mem.get(pid, 0.0)
+                k = kind(pid, spid, procs)
+                key = f"{pid}@{p['start']}"  # survives pid reuse
+                hot = p["cpu"] >= CPU_PCT or m >= MEM_GB
+                hot_minutes, runaway = 0.0, False
+                if hot:
+                    entry = old.get(key, {"first_hot": now})
+                    state[key] = entry
+                    hot_minutes = (now - entry["first_hot"]) / 60
+                    runaway = m >= MEM_GB or hot_minutes >= CPU_MINUTES
+                    if runaway and now - entry.get("last_notified", 0) >= RENOTIFY_MINUTES * 60:
+                        entry["last_notified"] = now
+                        offenders.setdefault(spid, []).append(
+                            {"pid": pid, "cpu": p["cpu"], "mem_gb": m, "hot_minutes": hot_minutes,
+                             "age": p["age"], "args": p["args"]})
+                stats["bash_processes"] += k == "bash"
+                stats["cpu_pct"] += p["cpu"]
+                stats["mem_gb"] += m
+                totals["runaways"] += runaway
+                with tracer.start_as_current_span("process") as pspan:
+                    pspan.set_attributes({
+                        "process.pid": pid, "process.parent_pid": p["ppid"],
+                        "process.command_line": p["args"][:1000],
+                        "process.executable.name": p["args"].split()[0].rsplit("/", 1)[-1],
+                        "process.cpu.percent": p["cpu"], "process.memory.footprint_gb": m,
+                        "process.age_seconds": etime_seconds(p["age"]),
+                        "stop_that.kind": k, "stop_that.hot": hot, "stop_that.hot_minutes": hot_minutes,
+                        "stop_that.runaway": runaway, "session.name": s["name"],
+                    })
+            sspan.set_attributes({
+                "session.name": s["name"], "session.id": s.get("sessionId", ""),
+                "session.cwd": s.get("cwd", ""), "session.kind": s.get("kind", ""),
+                "session.status": s.get("status", ""), "session.config_dir": s["config_dir"],
+                "session.age_seconds": (now * 1000 - s.get("startedAt", now * 1000)) / 1000,
+                "claude.pid": spid,
+                **{f"session.{k}": v for k, v in stats.items()},
+                "session.has_bash_processes": stats["bash_processes"] > 0,
+            })
+            for k in ("processes", "bash_processes", "cpu_pct", "mem_gb"):
+                totals[k] += stats[k]
+            totals["sessions_with_bash"] += stats["bash_processes"] > 0
+
+    root.set_attributes({"scan.sessions": len(sess), **{f"scan.{k}": v for k, v in totals.items()},
+                         "scan.dry_run": DRY_RUN, "scan.cpu_threshold_pct": CPU_PCT,
+                         "scan.cpu_minutes": CPU_MINUTES, "scan.mem_threshold_gb": MEM_GB})
+
+    for spid, plist in offenders.items():
+        s = sess[spid]
+        lines = "\n".join(describe(p) for p in plist)
+        log(f"runaway under {s['name']} (claude {spid}, {s.get('cwd', '?')}):\n{lines}")
+        notify_user(f"Runaway process in {s['name']}", "; ".join(
+            f"pid {p['pid']} " + (f"{p['mem_gb']:.0f} GB" if p["mem_gb"] >= MEM_GB else f"{p['cpu']:.0f}% CPU")
+            for p in plist))
+        message_session(tracer, s, (
+            "[stop-that] A process you started is running away:\n"
+            f"{lines}\n"
+            "If you did not mean for it to still be running, stop it now: kill the process, "
+            "and stop the background task or Monitor that owns it. Then tell the user, in one "
+            "line, what you stopped. If it is meant to run, tell the user why and leave it."
+        ))
+
+    if not DRY_RUN:
+        STATE_FILE.write_text(json.dumps(state, indent=1))
+    totals["sessions"] = len(sess)
+    return totals
+
+
+def main():
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    provider, tracer = setup_tracing()
+    try:
+        with tracer.start_as_current_span("scan"):
+            t = scan(tracer)
+        if not QUIET:
+            print(f"{t['sessions']} sessions, {t['sessions_with_bash']} with Bash processes; "
+                  f"{t['bash_processes']} Bash processes, {t['runaways']} runaways; "
+                  f"{t['cpu_pct']:.0f}% CPU and {t['mem_gb']:.1f} GB under Claude")
+    finally:
+        provider.shutdown()  # flush spans before exit
+
+
+if __name__ == "__main__":
+    main()
