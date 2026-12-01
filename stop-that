@@ -100,6 +100,13 @@ def processes():
             "ppid": int(parts[1]), "cpu": float(parts[2]), "age": parts[3],
             "start": " ".join(parts[4:9]), "args": parts[9],
         }
+    # comm (the executable path) can hold spaces too, so it needs its own ps call:
+    # the first word of args turns "Google Chrome Helper" into "Google".
+    out = subprocess.run(["/bin/ps", "-axo", "pid=,comm="], capture_output=True, text=True, check=True).stdout
+    for line in out.splitlines():
+        pid, _, comm = line.strip().partition(" ")
+        if pid.isdigit() and int(pid) in procs:
+            procs[int(pid)]["exe"] = comm.strip().rsplit("/", 1)[-1]
     return procs
 
 
@@ -265,7 +272,7 @@ def scan(tracer):
                     pspan.set_attributes({
                         "process.pid": pid, "process.parent_pid": p["ppid"],
                         "process.command_line": p["args"][:1000],
-                        "process.executable.name": p["args"].split()[0].rsplit("/", 1)[-1],
+                        "process.executable.name": p.get("exe") or p["args"].split()[0].rsplit("/", 1)[-1],
                         "process.cpu.percent": p["cpu"], "process.memory.footprint_gb": m,
                         "process.age_seconds": etime_seconds(p["age"]),
                         "stop_that.kind": k, "stop_that.hot": hot, "stop_that.hot_minutes": hot_minutes,
